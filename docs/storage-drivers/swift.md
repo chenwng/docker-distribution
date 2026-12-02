@@ -40,3 +40,4 @@ configuration file can specify the following optional parameters :
 |:--------------|:---------|
 | `tempurlcontainerkey`  |  Specify whether to use container secret key to generate temporary URL when set to true, or the account secret key otherwise. |
 | `tempurlmethods`  |  Array of HTTP methods that are supported by the TempURL middleware of the Swift server. For example: `["GET", "PUT", "HEAD", "POST", "DELETE"]` |
+| `tempurlpreferreddigests`  | Digest algorithms, in order of preference, used to generate the TempURL signature. The driver selects the first algorithm that Swift's `/info` endpoint reports as allowed. Supported values are `sha512`, `sha256`, and `sha1`. For example: `["sha512", "sha256", "sha1"]`. |

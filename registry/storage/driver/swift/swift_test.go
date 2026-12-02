@@ -1,6 +1,7 @@
 package swift
 
 import (
+	"errors"
 	"os"
 	"reflect"
 	"strconv"
@@ -94,6 +95,7 @@ func init() {
 			accessKey,
 			containerKey,
 			tempURLMethods,
+			nil,
 		}
 
 		return New(parameters)
@@ -261,5 +263,70 @@ func TestSwiftSegmentPath(t *testing.T) {
 
 	if s1 == s2 {
 		t.Fatalf("expected segment paths to differ, %s == %s", s1, s2)
+	}
+}
+
+func TestFindTempURLDigestAlgorithm(t *testing.T) {
+	ctx := t.Context()
+	cases := []struct {
+		name                             string
+		preferredDigests, allowedDigests []string
+		wantDigest                       string
+		wantErr                          error
+	}{
+		{
+			name:             "no allowed digests from swift",
+			preferredDigests: []string{},
+			allowedDigests:   []string{},
+			wantDigest:       tempURLDigestSHA1,
+		},
+		{
+			name:             "no allowed digests from swift with preferred digests",
+			preferredDigests: []string{tempURLDigestSHA512, tempURLDigestSHA256},
+			allowedDigests:   []string{},
+			wantDigest:       tempURLDigestSHA1,
+		},
+		{
+			name:             "allowed digests from swift",
+			preferredDigests: []string{},
+			allowedDigests:   []string{tempURLDigestSHA512, tempURLDigestSHA256},
+			wantDigest:       tempURLDigestSHA256,
+		},
+		{
+			name:             "allowed digests from swift, sha256 not available",
+			preferredDigests: []string{},
+			allowedDigests:   []string{tempURLDigestSHA512, tempURLDigestSHA1},
+			wantDigest:       tempURLDigestSHA512,
+		},
+		{
+			name:             "digest not supported",
+			preferredDigests: []string{},
+			allowedDigests:   []string{"md5"}, // md5 is not a valid Swift digest algorithm.
+			wantErr:          errNoDigestAvailable,
+		},
+		{
+			name:             "allowed digests from swift, prefer sha1",
+			preferredDigests: []string{tempURLDigestSHA1},
+			allowedDigests:   []string{tempURLDigestSHA512, tempURLDigestSHA1},
+			wantDigest:       tempURLDigestSHA1,
+		},
+		{
+			name:             "no shared digest",
+			preferredDigests: []string{tempURLDigestSHA256},
+			allowedDigests:   []string{tempURLDigestSHA512},
+			wantErr:          errNoDigestAvailable,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotDigest, err := findTempURLDigestAlgorithm(ctx, tc.preferredDigests, tc.allowedDigests)
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("got error %v, want %v", err, tc.wantErr)
+			}
+			if gotDigest != tc.wantDigest {
+				t.Errorf("got digest %q, want %q", gotDigest, tc.wantDigest)
+			}
+		})
 	}
 }

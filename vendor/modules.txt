@@ -390,7 +390,7 @@ github.com/matttproud/golang_protobuf_extensions/pbutil
 github.com/mitchellh/mapstructure
 # github.com/mitchellh/osext v0.0.0-20151018003038-5e2d6d41470f
 ## explicit
-# github.com/ncw/swift/v2 v2.0.4
+# github.com/ncw/swift/v2 v2.0.4 => github.com/AlexandrePhilibert/swift/v2 v2.0.0-20250628124623-3d09ec4a8c97
 ## explicit; go 1.16
 github.com/ncw/swift/v2
 github.com/ncw/swift/v2/swifttest

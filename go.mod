@@ -108,3 +108,5 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20260630182238-925bb5da69e7 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260706201446-f0a921348800 // indirect
 )
+
+replace github.com/ncw/swift/v2 v2.0.4 => github.com/AlexandrePhilibert/swift/v2 v2.0.0-20250628124623-3d09ec4a8c97

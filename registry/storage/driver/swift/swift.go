@@ -23,10 +23,12 @@ import (
 	"crypto/sha1"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +36,7 @@ import (
 	"github.com/mitchellh/mapstructure"
 	"github.com/ncw/swift/v2"
 
+	dcontext "github.com/distribution/distribution/v3/context"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/base"
 	"github.com/distribution/distribution/v3/registry/storage/driver/factory"
@@ -56,6 +59,20 @@ var readAfterWriteTimeout = 15 * time.Second
 
 // readAfterWriteWait defines the time to sleep between two retries
 var readAfterWriteWait = 200 * time.Millisecond
+
+const (
+	tempURLDigestSHA1   = "sha1"
+	tempURLDigestSHA256 = "sha256"
+	tempURLDigestSHA512 = "sha512"
+)
+
+var supportedDigests = []string{
+	tempURLDigestSHA1,
+	tempURLDigestSHA256,
+	tempURLDigestSHA512,
+}
+
+var errNoDigestAvailable = errors.New("no available digest algorithm")
 
 // Parameters A struct that encapsulates all of the driver parameters after all values have been set
 type Parameters struct {
@@ -84,6 +101,7 @@ type Parameters struct {
 	AccessKey                   string
 	TempURLContainerKey         bool
 	TempURLMethods              []string
+	TempURLPreferredDigests     []string
 }
 
 // swiftInfo maps the JSON structure returned by Swift /info endpoint
@@ -92,7 +110,8 @@ type swiftInfo struct {
 		Version string `mapstructure:"version"`
 	}
 	Tempurl struct {
-		Methods []string `mapstructure:"methods"`
+		Methods        []string `mapstructure:"methods"`
+		AllowedDigests []string `mapstructure:"allowed_digests"`
 	}
 	BulkDelete struct {
 		MaxDeletesPerRequest int `mapstructure:"max_deletes_per_request"`
@@ -111,16 +130,18 @@ func (factory *swiftDriverFactory) Create(parameters map[string]interface{}) (st
 }
 
 type driver struct {
-	Conn                 *swift.Connection
-	Container            string
-	Prefix               string
-	BulkDeleteSupport    bool
-	BulkDeleteMaxDeletes int
-	ChunkSize            int
-	SecretKey            string
-	AccessKey            string
-	TempURLContainerKey  bool
-	TempURLMethods       []string
+	Conn                    *swift.Connection
+	Container               string
+	Prefix                  string
+	BulkDeleteSupport       bool
+	BulkDeleteMaxDeletes    int
+	ChunkSize               int
+	SecretKey               string
+	AccessKey               string
+	TempURLContainerKey     bool
+	TempURLMethods          []string
+	TempURLAllowedDigests   []string
+	TempURLPreferredDigests []string
 }
 
 type baseEmbed struct {
@@ -188,6 +209,13 @@ func FromParameters(parameters map[string]interface{}) (*Driver, error) {
 // New constructs a new Driver with the given Openstack Swift credentials and container name
 func New(params Parameters) (*Driver, error) {
 	ctx := context.Background()
+
+	for _, digest := range params.TempURLPreferredDigests {
+		if !slices.Contains(supportedDigests, digest) {
+			return nil, fmt.Errorf("unsupported digest algorithm %q; supported algorithms are %q", digest, supportedDigests)
+		}
+	}
+
 	transport := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		MaxIdleConnsPerHost: 2048,
@@ -231,12 +259,13 @@ func New(params Parameters) (*Driver, error) {
 	}
 
 	d := &driver{
-		Conn:           ct,
-		Container:      params.Container,
-		Prefix:         params.Prefix,
-		ChunkSize:      params.ChunkSize,
-		TempURLMethods: make([]string, 0),
-		AccessKey:      params.AccessKey,
+		Conn:                    ct,
+		Container:               params.Container,
+		Prefix:                  params.Prefix,
+		ChunkSize:               params.ChunkSize,
+		TempURLMethods:          make([]string, 0),
+		AccessKey:               params.AccessKey,
+		TempURLPreferredDigests: params.TempURLPreferredDigests,
 	}
 
 	info := swiftInfo{}
@@ -246,6 +275,7 @@ func New(params Parameters) (*Driver, error) {
 		if err := mapstructure.Decode(config, &info); err == nil {
 			d.TempURLContainerKey = info.Swift.Version >= "2.3.0"
 			d.TempURLMethods = info.Tempurl.Methods
+			d.TempURLAllowedDigests = info.Tempurl.AllowedDigests
 			if d.BulkDeleteSupport {
 				d.BulkDeleteMaxDeletes = info.BulkDelete.MaxDeletesPerRequest
 			}
@@ -651,7 +681,22 @@ func (d *driver) URLFor(ctx context.Context, path string, options map[string]int
 		}
 	}
 
-	tempURL := d.Conn.ObjectTempUrl(d.Container, d.swiftPath(path), d.SecretKey, methodString, expiresTime)
+	digest, err := findTempURLDigestAlgorithm(ctx, d.TempURLPreferredDigests, d.TempURLAllowedDigests)
+	if err != nil {
+		return "", fmt.Errorf("select temp URL digest algorithm: %w", err)
+	}
+
+	var tempURL string
+	switch digest {
+	case tempURLDigestSHA1:
+		tempURL = d.Conn.ObjectTempUrl(d.Container, d.swiftPath(path), d.SecretKey, methodString, expiresTime)
+	case tempURLDigestSHA256:
+		tempURL = d.Conn.ObjectTempUrlSha256(d.Container, d.swiftPath(path), d.SecretKey, methodString, expiresTime)
+	case tempURLDigestSHA512:
+		tempURL = d.Conn.ObjectTempUrlSha512(d.Container, d.swiftPath(path), d.SecretKey, methodString, expiresTime)
+	default:
+		return "", fmt.Errorf("unsupported digest algorithm")
+	}
 
 	if d.AccessKey != "" {
 		// On HP Cloud, the signature must be in the form of tenant_id:access_key:signature
@@ -786,6 +831,47 @@ func generateSecret() (string, error) {
 
 func getSegmentPath(segmentsPath string, partNumber int) string {
 	return fmt.Sprintf("%s/%016d", segmentsPath, partNumber)
+}
+
+// findTempURLDigestAlgorithm determines the digest algorithm based on the digests
+// preferred by the user, allowed by Swift, and supported by the Swift client.
+// If Swift doesn't return allowed digests, SHA1 is used by default.
+// https://github.com/openstack/swift/blob/8a884e64b1e109264dd7e8b973daa4a64a8a923f/swift/common/middleware/tempurl.py#L70-L72
+// If the user hasn't configured a preference, SHA256 is used when available to align with python-swiftclient.
+// https://github.com/openstack/python-swiftclient/blob/d7e4931dae9030a6c92dd333b7f5b7d0ec675845/ChangeLog#L128-L131
+// Otherwise, the first allowed digest supported by the Swift client is used.
+// If preferred digests are configured, the first available preferred digest is used.
+func findTempURLDigestAlgorithm(ctx context.Context, preferredDigests, allowedDigests []string) (string, error) {
+	logger := dcontext.GetLogger(ctx)
+	if len(allowedDigests) == 0 {
+		logger.Info("Swift returned no allowed digests; using SHA1 by default")
+		return tempURLDigestSHA1, nil
+	}
+
+	if len(preferredDigests) == 0 {
+		if slices.Contains(allowedDigests, tempURLDigestSHA256) {
+			logger.Debugf("using %q as the digest algorithm", tempURLDigestSHA256)
+			return tempURLDigestSHA256, nil
+		}
+
+		for _, allowed := range allowedDigests {
+			if slices.Contains(supportedDigests, allowed) {
+				logger.Debugf("using available %q as the digest algorithm", allowed)
+				return allowed, nil
+			}
+		}
+
+		return "", errNoDigestAvailable
+	}
+
+	for _, preferred := range preferredDigests {
+		if slices.Contains(allowedDigests, preferred) && slices.Contains(supportedDigests, preferred) {
+			logger.Debugf("using preferred %q as the digest algorithm", preferred)
+			return preferred, nil
+		}
+	}
+
+	return "", errNoDigestAvailable
 }
 
 type writer struct {
